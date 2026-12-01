@@ -21,28 +21,27 @@
  *                                                                         *
  ***************************************************************************/
 """
-from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication
+from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMessageBox, QTableWidgetItem
+from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMessageBox, QTableWidgetItem, QApplication
 
 # Initialize Qt resources from file resources.py
 from .resources import *
 # Import the code for the dialog
 from .dggrid_dialog import DGGRIDDialog, OptionsWindow
 
-from .DrawRect import RectangleMapTool
+from .DrawRect import RectangleMapTool, extentToWgs84
 from qgis.core import QgsVectorLayer, QgsProject, QgsVectorFileWriter, QgsCoordinateTransformContext, QgsMapLayer
+from qgis.core import QgsGeometry, QgsRectangle, QgsPointXY, QgsWkbTypes, QgsMessageLog, Qgis
+from qgis.core import QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsProcessingUtils, QgsSettings, QgsDistanceArea
 
 from osgeo import ogr, osr
-from pyproj import CRS, Transformer
-from shapely.wkt import loads
-from shapely.ops import transform
-import os, requests, platform, stat, subprocess, uuid, sys
+import os, subprocess, uuid, sys, importlib, re
 from collections import defaultdict
 from glob import glob
-import pandas as pd
-from shapely.geometry import box
-from shapely.geometry import Polygon
+
+from . import deps, dggrid_exe
+deps.addDepsPath()
 
 try:
     import h3
@@ -50,6 +49,62 @@ try:
     h3_chc = 1
 except:
     h3_chc = 0
+
+
+# grids with a hierarchical index in DGGRID 9.1 (ZORDER hangs on ISEA4D/4T)
+HIER_SYS = {"ISEA7H": "Z7", "IGEO7v2": "Z7", "FULLER7H": "Z7",
+            "ISEA3H": "Z3", "FULLER3H": "Z3", "ISEA4H": "ZORDER", "FULLER4H": "ZORDER"}
+
+
+def hierOutMeta(sysn):
+    return {"output_address_type": "HIERNDX", "output_hier_ndx_system": sysn, "output_hier_ndx_form": "DIGIT_STRING",
+            "output_cell_label_type": "OUTPUT_ADDRESS_TYPE", "shapefile_id_field_length": 40}
+
+
+def layerGeomsWgs84(layer):
+    xform = QgsCoordinateTransform(layer.crs(), QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
+    geoms = []
+    for f in layer.getFeatures():
+        if f.hasGeometry():
+            g = QgsGeometry(f.geometry())
+            g.transform(xform)
+            geoms.append(g)
+    return geoms
+
+
+def h3CellGeom(cell):
+    ring = [QgsPointXY(lng, lat) for lat, lng in h3.cell_to_boundary(cell)]
+    return QgsGeometry.fromPolygonXY([ring + ring[:1]])
+
+EARTH_M2 = 510065621724.0  # wgs84 ellipsoid surface
+
+
+def cellCount(exe, dggs_type, res, wd):
+    # exact whole earth count via dggrid OUTPUT_STATS, ca 10 ms
+    meta = os.path.join(wd, f"stats_{uuid.uuid4()}.meta")
+    with open(meta, "w") as f:
+        f.write(f"dggrid_operation OUTPUT_STATS\ndggs_type {dggs_type}\ndggs_res_spec {res}\n")
+    try:
+        p = subprocess.run([exe, meta], capture_output=True, text=True, cwd=wd, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    finally:
+        os.remove(meta)
+    table = False
+    for l in p.stdout.splitlines():
+        t = l.split()
+        if t[:1] == ["Res"]:
+            table = True
+        elif table and len(t) >= 2 and t[0] == str(res):
+            return int(t[1].replace(",", ""))
+    return None
+
+
+def areaFraction(geoms):
+    d = QgsDistanceArea()
+    d.setSourceCrs(QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance().transformContext())
+    d.setEllipsoid("WGS84")
+    return min(1.0, sum(d.measureArea(g) for g in geoms) / EARTH_M2)
+
 
 class DGGRID:
     """QGIS Plugin Implementation."""
@@ -160,28 +215,10 @@ class DGGRID:
                 action)
             self.iface.removeToolBarIcon(action)
 
-    def getTransformedGeometry(self, geom_wkt, srs_wkt, env=False):
-        geom = loads(geom_wkt)
-        
-        from_crs = CRS.from_wkt(srs_wkt)
-        to_crs = CRS.from_epsg(4326)
-        
-        transformer = Transformer.from_crs(from_crs, to_crs, always_xy=True)
-        projected = transform(transformer.transform, geom)
-        
-        proj_geom = ogr.CreateGeometryFromWkt(projected.wkt)       
-        
-        if env:
-            return proj_geom.GetEnvelope()
-        else:
-            return proj_geom
-
     def getCanvasExtent(self):
-        canvas = QgsProject.instance()
-        srs_wkt = canvas.crs().toWkt()
         ext = self.iface.mapCanvas().extent()
-        
-        minx, maxx, miny, maxy = self.getTransformedGeometry(ext.asWktPolygon(), srs_wkt, env=True)
+
+        minx, maxx, miny, maxy = extentToWgs84(ext, QgsProject.instance().crs())
             
         self.dlg.sb_extent_minx.setValue(minx)
         self.dlg.sb_extent_miny.setValue(miny)
@@ -192,10 +229,9 @@ class DGGRID:
         layerName = self.dlg.cb_layers.currentText()
         layers = QgsProject.instance().mapLayersByName(layerName)
         if len(layers) > 0:
-            srs_wkt = layers[0].crs().toWkt()        
             ext = layers[0].extent()
-            
-            minx, maxx, miny, maxy = self.getTransformedGeometry(ext.asWktPolygon(), srs_wkt, env=True)
+
+            minx, maxx, miny, maxy = extentToWgs84(ext, layers[0].crs())
                         
             self.dlg.sb_extent_minx.setValue(minx)
             self.dlg.sb_extent_miny.setValue(miny)
@@ -231,15 +267,19 @@ class DGGRID:
         if oname == "pb_browsecellids":
             self.dlg.lw_cellids.clear()
 
-            filePath, _filter = QFileDialog.getOpenFileName(self.dlg, "Select cell id file","", 'txt(*.txt *.TXT)')
+            filePath, _filter = QFileDialog.getOpenFileName(self.dlg, "Select cell id file","", 'cell ids (*.txt *.csv *.TXT *.CSV)')
 
             if os.path.isfile(filePath):
                 with open(filePath) as f:
-                    cell_id_txt = f.read()
+                    # skip '# parent,' lines of the nbr/chd txt output
+                    cell_id_txt = "\n".join(l for l in f if not l.lstrip().startswith("#"))
             
-                cell_id_list = set([i.strip() for i in cell_id_txt.split(",") if i.strip().isnumeric()])
+                is_h3 = self.dlg.cb_dggstype_2.currentText() == "UBER H3"
+                cell_id_list = sorted(set(i for i in re.split(r"[,\s]+", cell_id_txt) if i and (is_h3 or i.isdigit())))
 
-                self.dlg.lw_cellids.addItems(sorted(cell_id_list))
+                self.dlg.lw_cellids.addItems(cell_id_list)
+                if cell_id_list:
+                    self.setResFromId(cell_id_list[0])
     
     def getSelectedCellIds(self):
         try:
@@ -256,7 +296,9 @@ class DGGRID:
             res = splitted[2].removeprefix("r")
             
         try:
-            self.dlg.cb_dggstype_2.setCurrentText(dggrid_type.upper())
+            idx = self.dlg.cb_dggstype_2.findText(dggrid_type, Qt.MatchFlag.MatchFixedString)
+            if idx >= 0:
+                self.dlg.cb_dggstype_2.setCurrentIndex(idx)
         except:
             pass
         
@@ -266,6 +308,12 @@ class DGGRID:
             pass
         
         self.dlg.lw_cellids.clear()
+        try:
+            if layer.fields().field("global_id").isNumeric():
+                QMessageBox.information(None, "Message", "Layer has SEQNUM ids, cell ids need a hierarchical index (Z7/Z3/ZORDER).")
+                return
+        except:
+            pass
         for f in features:
             value = f.attribute("global_id")            
             self.dlg.lw_cellids.addItem(str(value))
@@ -277,6 +325,10 @@ class DGGRID:
         if oname == "cb_dggstype":
             dgg_type = self.dlg.cb_dggstype.currentText()
             
+            self.dlg.chb_hierndx.setEnabled(dgg_type in HIER_SYS)
+            if dgg_type not in HIER_SYS:
+                self.dlg.chb_hierndx.setChecked(False)
+
             if dgg_type == "UBER H3":
                 self.dlg.chb_metafile.setChecked(False)
                 self.dlg.chb_centroid.setChecked(False)
@@ -308,43 +360,73 @@ class DGGRID:
                 
                 self.dlg.sb_resolution_2.setMaximum(15)
                 
-                self.dlg.sb_cellid.setVisible(False)
-                self.dlg.le_cellid.setVisible(True)
-                
             else:
                 self.dlg.chb_centroid_2.setEnabled(True)
                 self.dlg.chb_metafile_2.setEnabled(True)
                 
                 self.dlg.sb_resolution_2.setMaximum(35)
-                
-                self.dlg.sb_cellid.setVisible(True)
-                self.dlg.le_cellid.setVisible(False)
     
+    def workDir(self):
+        # empty -> qgis processing temp folder (gone when qgis closes)
+        return self.dlg.le_wdir.text().strip() or QgsProcessingUtils.tempFolder()
+
+    def loadUiSettings(self):
+        s = QgsSettings()
+        wdir = s.value("dggrid/ui/wdir", "", type=str)
+        if os.path.isdir(wdir):
+            self.dlg.le_wdir.setText(wdir)
+        self.dlg.cb_dtype.setCurrentText(s.value("dggrid/ui/format", self.dlg.cb_dtype.currentText(), type=str))
+        self.dlg.cb_add_to_layer.setChecked(s.value("dggrid/ui/add_to_map", self.dlg.cb_add_to_layer.isChecked(), type=bool))
+        self.dlg.cb_dggstype.setCurrentText(s.value("dggrid/ui/dggs_type", self.dlg.cb_dggstype.currentText(), type=str))
+        self.dlg.sb_resolution.setValue(s.value("dggrid/ui/res", self.dlg.sb_resolution.value(), type=int))
+        self.dlg.chb_advanced.setChecked(s.value("dggrid/ui/advanced", False, type=bool))
+
+    def saveUiSettings(self):
+        s = QgsSettings()
+        s.setValue("dggrid/ui/wdir", self.dlg.le_wdir.text().strip())
+        s.setValue("dggrid/ui/format", self.dlg.cb_dtype.currentText())
+        s.setValue("dggrid/ui/add_to_map", self.dlg.cb_add_to_layer.isChecked())
+        s.setValue("dggrid/ui/dggs_type", self.dlg.cb_dggstype.currentText())
+        s.setValue("dggrid/ui/res", self.dlg.sb_resolution.value())
+
+    def showAdvanced(self):
+        on = self.dlg.chb_advanced.isChecked()
+        QgsSettings().setValue("dggrid/ui/advanced", on)
+        boxes = (self.dlg.chb_metafile, self.dlg.chb_metafile_2, self.dlg.chb_neighbor_2, self.dlg.chb_children_2)
+        for w in boxes + (self.dlg.pb_options,):
+            w.setVisible(on)
+        if not on:
+            for w in boxes:
+                w.setChecked(False)
+
     def outFolderCheck(self):
-        folder_path = self.dlg.le_wdir.text()
+        folder_path = self.dlg.le_wdir.text().strip()
         
-        if os.path.isdir(folder_path):
+        if not folder_path or os.path.isdir(folder_path):
             self.dlg.lbl_wdir.setText("")
         else:
             self.dlg.lbl_wdir.setText('<html><head/><body><p><span style=" color:#ff0000;"> Invalid folder path! </span></p></body></html>')
         
 
     def addCellId(self):
-        if self.dlg.cb_dggstype_2.currentText() == "UBER H3":
-            value = self.dlg.le_cellid.text()
-            self.dlg.lw_cellids.addItem(str(value))
-            self.dlg.le_cellid.setText("")
-            
-            try:
+        value = self.dlg.le_cellid.text().strip()
+        if not value:
+            return
+        self.dlg.lw_cellids.addItem(value)
+        self.dlg.le_cellid.setText("")
+
+        self.setResFromId(value)
+
+    def setResFromId(self, value):
+        try:
+            if self.dlg.cb_dggstype_2.currentText() == "UBER H3":
                 res = h3.get_resolution(value)
-                self.dlg.sb_resolution_2.setValue(int(res))
-            except:
-                pass
-            
-        else:            
-            value = int(self.dlg.sb_cellid.value())
-            self.dlg.lw_cellids.addItem(str(value))
-            self.dlg.sb_cellid.setValue(0)
+            else:
+                # Z7/Z3/ZORDER digit string: 2 base cell digits + 1 per res
+                res = len(value) - 2
+            self.dlg.sb_resolution_2.setValue(int(res))
+        except:
+            pass
 
 
     def clearCellId(self):
@@ -358,60 +440,73 @@ class DGGRID:
                 self.dlg.lw_cellids.takeItem(selected_row)
 
     def download_exe(self):
-        folder = os.path.dirname(__file__)
-        
-        uname = platform.uname()
-        cpu = uname.machine.lower()
-        opsystem = uname.system.lower()
-        
-        files = {
-            'linux-aarch64': 'https://github.com/allixender/dggrid4py/releases/download/v0.3.2/dggrid-linux-aarch-gnu',
-            'linux-x86_64': 'https://github.com/allixender/dggrid4py/releases/download/v0.3.2/dggrid-linux-x64',
-            'darwin-arm64': 'https://github.com/allixender/dggrid4py/releases/download/v0.3.2/dggrid-macos-aarch',
-            'windows-amd64': 'https://github.com/allixender/DGGRID/releases/download/v8.43b-1/dggrid-windows.exe'
-        }
+        self.local_path = dggrid_exe.findExe()
 
-        url = files.get(f"{opsystem}-{cpu}", None)
-        if url is None:
-            raise ValueError(f"No portable executable available for {opsystem} {cpu}. Please use dggrid4py with a local DGGRID installation.")
-                        
-        filename = os.path.split(url)[-1]
-        self.local_path = os.path.join(folder, filename)
-
-        if not os.path.isfile(self.local_path):
-            res = QMessageBox.question(None, "Message", """Executable file is not available. Do you want to download?""")
-            if res == QMessageBox.Yes:
+        if self.local_path is None:
+            res = QMessageBox.question(None, "Message", f"DGGRID {dggrid_exe.RELEASE} executable is not available. Do you want to download?")
+            if res == QMessageBox.StandardButton.Yes:
                 try:
-                    try:
-                        response = requests.get(url, stream=True)
-                    except:
-                        response = requests.get(url, stream=True, verify=False)
-                        
-                    response.raise_for_status()
-                    
-                    with open(self.local_path, 'wb') as f:
-                        for chunk in response.iter_content(chunk_size=8192):
-                            f.write(chunk)
+                    self.local_path = dggrid_exe.downloadExe()
+                except Exception as e:
+                    QMessageBox.critical(None, "ERROR", f"DGGRID download failed:\n{e}")
 
-                    current_permissions = os.stat(self.local_path).st_mode
-                    try:
-                        os.chmod(self.local_path, current_permissions | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                    except:
-                        pass
-                    
-                    if os.path.isfile(self.local_path):
-                        self.dlg.show()
+    def hierIds(self):
+        if self.dlg.tabWidget.currentIndex() == 1:
+            return True
+        return self.dlg.chb_hierndx.isChecked() and self.dlg.cb_dggstype.currentText() in HIER_SYS
 
-                except:
-                    pass            
+    def bigRunOk(self, dggs_type):
+        # rough estimate: whole earth count x share of clip area, ask above 1M
+        res = self.dlg.sb_resolution.value()
+        try:
+            if self.dlg.chb_wholeEarth.isChecked():
+                frac = 1.0
+            elif self.dlg.chb_use_features.isChecked():
+                layers = QgsProject.instance().mapLayersByName(self.dlg.cb_layers.currentText())
+                frac = areaFraction(layerGeomsWgs84(layers[0])) if layers else 1.0
             else:
-                pass
-        else:
-            self.dlg.show()
+                frac = areaFraction([QgsGeometry.fromRect(QgsRectangle(
+                    self.dlg.sb_extent_minx.value(), self.dlg.sb_extent_miny.value(),
+                    self.dlg.sb_extent_maxx.value(), self.dlg.sb_extent_maxy.value()))])
+            if dggs_type == "UBER H3":
+                total = h3.get_num_cells(res)
+            else:
+                total = cellCount(self.local_path, dggs_type, res, self.workDir())
+            n = int(total * frac)
+        except Exception:
+            return True
+        if n < 1000000:
+            return True
+        return QMessageBox.question(None, "DGGRID", f"ca {n:,} cells at res {res}, that takes a while and lots of disk.\nContinue?") == QMessageBox.StandardButton.Yes
+
+    def runDggrid(self, meta_file_path):
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.run([self.local_path, meta_file_path], capture_output=True, text=True,
+                           cwd=os.path.dirname(meta_file_path), creationflags=flags)
+        log = p.stdout + p.stderr
+        ok = p.returncode == 0
+        QgsMessageLog.logMessage(log, "DGGRID", Qgis.MessageLevel.Info if ok else Qgis.MessageLevel.Critical)
+        if not ok:
+            lines = log.splitlines()
+            i = next((n for n, l in enumerate(lines) if "FATAL" in l), max(len(lines) - 4, 0))
+            QMessageBox.critical(None, "DGGRID", "\n".join(lines[i:i + 4]) or f"dggrid exit code {p.returncode}")
+        return ok
+
+    def setDggridAvailable(self):
+        # without dggrid only UBER H3 (python h3) works
+        ok = bool(self.local_path)
+        for cb in (self.dlg.cb_dggstype, self.dlg.cb_dggstype_2):
+            for i in range(cb.count()):
+                t = cb.itemText(i)
+                if t not in ("", "UBER H3"):
+                    cb.model().item(i).setEnabled(ok)
+            if not ok:
+                cb.setCurrentText("UBER H3")
+        self.dlg.pb_options.setEnabled(ok)
     
     def createShapefile(self, clip_wkts, tmp_uuid, crs_wkt=None):
         outfile_name = f"region_{tmp_uuid}.shp"
-        outfile_path = os.path.join(self.dlg.le_wdir.text(), outfile_name)
+        outfile_path = os.path.join(self.workDir(), outfile_name)
         
         driver = ogr.GetDriverByName("ESRI Shapefile")
         ds = driver.CreateDataSource(outfile_path)
@@ -460,7 +555,7 @@ class DGGRID:
             
             suffix = 0
             while True:
-                outfile_path = os.path.join(self.dlg.le_wdir.text(), outfile_name) if suffix==0 else os.path.join(self.dlg.le_wdir.text(), outfile_name.replace(f".{ext}", f"_{suffix}.{ext}"))    
+                outfile_path = os.path.join(self.workDir(), outfile_name) if suffix==0 else os.path.join(self.workDir(), outfile_name.replace(f".{ext}", f"_{suffix}.{ext}"))    
                 if not os.path.isfile(outfile_path):
                     break
                 suffix += 1
@@ -472,7 +567,7 @@ class DGGRID:
     
     def createPath2(self, dtype, tmp_uuid):
         outfile_name_ = self.dlg.le_outFileName.text()
-        working_folder_path = self.dlg.le_wdir.text()
+        working_folder_path = self.workDir()
         resolution = self.dlg.sb_resolution_2.value()
         
         if outfile_name_:
@@ -483,7 +578,7 @@ class DGGRID:
             
             suffix = 0
             while True:
-                outfile_path = os.path.join(self.dlg.le_wdir.text(), outfile_name) if suffix==0 else os.path.join(self.dlg.le_wdir.text(), outfile_name.replace(".gpkg", f"_{suffix}.gpkg"))    
+                outfile_path = os.path.join(self.workDir(), outfile_name) if suffix==0 else os.path.join(self.workDir(), outfile_name.replace(".gpkg", f"_{suffix}.gpkg"))    
                 if not os.path.isfile(outfile_path):
                     break
                 suffix += 1
@@ -537,7 +632,8 @@ class DGGRID:
         else:
             layer = ds.CreateLayer(layer_name, srs, ogr.wkbPoint)
 
-        layer.CreateField(ogr.FieldDefn("global_id", ogr.OFTInteger64))
+        hier_ids = self.hierIds()
+        layer.CreateField(ogr.FieldDefn("global_id", ogr.OFTString if hier_ids else ogr.OFTInteger64))
         defn = layer.GetLayerDefn()
         
         for en, feat_ in enumerate(features, 1):
@@ -624,10 +720,9 @@ class DGGRID:
         layer.CreateField(ogr.FieldDefn("global_id", ogr.OFTString))
         defn = layer.GetLayerDefn()
         
-        for global_id, geom_shapely in hexagons:
-            
-            geom_wkt = geom_shapely.wkt
-            geom_ogr = ogr.CreateGeometryFromWkt(geom_wkt)
+        for global_id, geom in hexagons:
+
+            geom_ogr = ogr.CreateGeometryFromWkt(geom.asWkt())
             
             if output_type == "KML": geom_ogr.SwapXY()
             
@@ -662,7 +757,7 @@ class DGGRID:
     
     
     def createMetaDict(self, tmp_uuid, create_seqnum=True, create_region=True):
-        working_folder_path = self.dlg.le_wdir.text()
+        working_folder_path = self.workDir()
         
         if self.dlg.tabWidget.currentIndex() == 0:
             
@@ -682,33 +777,24 @@ class DGGRID:
                     layers = QgsProject.instance().mapLayersByName(layerName)
                     if len(layers) > 0:
                         outfile_name = f"region_{tmp_uuid}.shp"
-                        out_path = os.path.join(self.dlg.le_wdir.text(), outfile_name)
+                        out_path = os.path.join(self.workDir(), outfile_name)
                         
-                        crs_wkt = layers[0].crs().toWkt()
-                        srs = osr.SpatialReference()
-                        srs.ImportFromWkt(crs_wkt)
-                        
-                        features = layers[0].getFeatures()
-                        
-                        wkt_list = []
+                        # dggrid reads lon/lat, ignores .prj
+                        wkt_list = [g.asWkt() for g in layerGeomsWgs84(layers[0])]
 
-                        for feat in features:
-                            wkt = feat.geometry().asWkt()
-                            wkt_list.append(wkt)
-                        
-                        self.createShapefile(wkt_list, tmp_uuid, crs_wkt=crs_wkt)
+                        self.createShapefile(wkt_list, tmp_uuid)
                         
                         clip_region_files = out_path
                         clip_subset_type = "SHAPEFILE"
             
             else:
                 clip_subset_type = "SHAPEFILE"
-                clip_geom = box(minx, miny, maxx, maxy)
+                clip_geom = QgsGeometry.fromRect(QgsRectangle(minx, miny, maxx, maxy))
                 if create_region:
-                    clip_region_files = self.createShapefile([clip_geom.wkt], tmp_uuid)
+                    clip_region_files = self.createShapefile([clip_geom.asWkt()], tmp_uuid)
                 else:
                     outfile_name = f"region_{tmp_uuid}.shp"
-                    clip_region_files = os.path.join(self.dlg.le_wdir.text(), outfile_name)
+                    clip_region_files = os.path.join(self.workDir(), outfile_name)
             
             dggrid_operation = "GENERATE_GRID"
             dggs_type = self.dlg.cb_dggstype.currentText()
@@ -730,8 +816,11 @@ class DGGRID:
                 "cell_output_file_name": cell_output_file_name,
                 "point_output_type": point_output_type,
                 "point_output_file_name" : point_output_file_name,
-                "longitude_wrap_mode" : "UNWRAP_EAST"
+                "longitude_wrap_mode" : "UNWRAP_EAST",
+                "output_address_type": "SEQNUM"
             }
+            if self.hierIds():
+                meta_dict.update(hierOutMeta(HIER_SYS[dggs_type]))
             
             return meta_dict
         
@@ -739,15 +828,16 @@ class DGGRID:
             lw_cnt = self.dlg.lw_cellids.count()
             cell_id_list = set([self.dlg.lw_cellids.item(x).text() for x in range(lw_cnt)])
             
-            seqnum_file_path = os.path.join(working_folder_path, "seqnums_" + tmp_uuid + ".txt")
+            seqnum_file_path = os.path.join(working_folder_path, "cellids_" + tmp_uuid + ".txt")
             
             if create_seqnum:
                 with open(seqnum_file_path, "w") as f:
-                    f.write(",\n".join(cell_id_list)+"\n")
+                    f.write("\n".join(cell_id_list)+"\n")
             
             dggrid_operation = "GENERATE_GRID"
-            clip_subset_type = "SEQNUMS"
+            clip_subset_type = "ADDRESS_FILES"
             dggs_type = self.dlg.cb_dggstype_2.currentText()
+            sysn = HIER_SYS.get(dggs_type, "Z7")
             dggs_res_spec = self.dlg.sb_resolution_2.value()
             
             clip_region_files = seqnum_file_path
@@ -774,7 +864,12 @@ class DGGRID:
                 "cell_output_file_name": cell_output_file_name,
                 "point_output_type": point_output_type,
                 "point_output_file_name" : point_output_file_name,
-                "longitude_wrap_mode" : "UNWRAP_EAST"
+                "longitude_wrap_mode" : "UNWRAP_EAST",
+                "input_address_type": "HIERNDX",
+                "input_hier_ndx_system": sysn,
+                "input_hier_ndx_form": "DIGIT_STRING",
+                "hier_indexing_system_type": sysn,
+                **hierOutMeta(sysn)
             }
             
             if self.dlg.chb_neighbor_2.isChecked():
@@ -782,8 +877,9 @@ class DGGRID:
                 meta_dict["neighbor_output_file_name"] = f"{neighbor_output_file_name}"
             
             if self.dlg.chb_children_2.isChecked():
-                meta_dict["children_output_type"] = f"{children_output_type}"
-                meta_dict["children_output_file_name"] = f"{children_output_file_name}"
+                # hierarchical children (not the spatial children_output_type)
+                meta_dict["indexing_children_output_type"] = f"{children_output_type}"
+                meta_dict["indexing_children_output_file_name"] = f"{children_output_file_name}"
             
             return meta_dict
             
@@ -796,26 +892,15 @@ class DGGRID:
         return meta
     
     def polygon_to_h3(self, geom, res):
-        if geom.geom_type == "Polygon":
-            exterior = [(lat, lng) for lng, lat in geom.exterior.coords]
-            holes = [
-                [(lat, lng) for lng, lat in ring.coords]
-                for ring in geom.interiors
-            ]
-            poly = LatLngPoly(exterior, holes)
-            return h3.polygon_to_cells(poly, res)
-
-        elif geom.geom_type == "MultiPolygon":
-            cells = set()
-            for poly_geom in geom.geoms:
-                exterior = [(lat, lng) for lng, lat in poly_geom.exterior.coords]
-                holes = [
-                    [(lat, lng) for lng, lat in ring.coords]
-                    for ring in poly_geom.interiors
-                ]
-                poly = LatLngPoly(exterior, holes)
-                cells.update(h3.polygon_to_cells(poly, res))
+        cells = set()
+        if geom.type() != QgsWkbTypes.PolygonGeometry:
             return cells
+        parts = geom.asMultiPolygon() if geom.isMultipart() else [geom.asPolygon()]
+        for rings in parts:
+            latlng = [[(p.y(), p.x()) for p in ring] for ring in rings]
+            poly = LatLngPoly(latlng[0], *latlng[1:])
+            cells.update(h3.polygon_to_cells(poly, res))
+        return cells
         
     def get_neighbors(self, h3_id, k):
         neighbors = h3.grid_disk(h3_id, k)
@@ -825,11 +910,36 @@ class DGGRID:
         children = h3.cell_to_children(h3_id, child_res)
         return list(children)
     
+    def ensureH3(self):
+        global h3, LatLngPoly, h3_chc
+        if h3_chc:
+            return True
+        res = QMessageBox.question(None, "h3 missing", "Python package h3 is needed for UBER H3.\n"
+                                   f"Install it now (pip) into\n{deps.depsDir()} ?")
+        if res != QMessageBox.StandardButton.Yes:
+            return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok, log = deps.pipInstall(["h3"])
+        finally:
+            QApplication.restoreOverrideCursor()
+        if ok:
+            try:
+                importlib.invalidate_caches()
+                import h3
+                from h3 import LatLngPoly
+                h3_chc = 1
+            except ImportError as e:
+                ok, log = False, str(e)
+        if not ok:
+            QMessageBox.critical(None, "h3 install failed", log[-1500:] + "\n\nmanually:\n" + " ".join(deps.pipCmd(["h3"])))
+        return ok
+
     def run_uber_h3(self):
         if h3_chc == 0:
             QMessageBox.information(None, "ERROR", """H3 library is necessary for this grid type. Please install the library manually using OSGeo4W Shell and restart QGIS.\n (pip install h3)""")
         else:
-            output_folder_path = self.dlg.le_wdir.text()
+            output_folder_path = self.workDir()
             resolution = self.dlg.sb_resolution.value()
             
             if not self.dlg.chb_use_features.isChecked():
@@ -838,7 +948,7 @@ class DGGRID:
                 maxx = self.dlg.sb_extent_maxx.value()
                 maxy = self.dlg.sb_extent_maxy.value()
                 
-                region_geom = box(minx, miny, maxx, maxy)
+                region_geom = QgsGeometry.fromRect(QgsRectangle(minx, miny, maxx, maxy))
                 
                 all_cells = self.polygon_to_h3(region_geom, resolution)
             
@@ -848,29 +958,24 @@ class DGGRID:
                 all_cells = set()
                 geom_list = []
                 
-                if len(layers) > 0:                        
-                    features = layers[0].getFeatures()
-                    for feat in features:
-                        wkt = feat.geometry().asWkt()
-                        geom_list.append(loads(wkt))
-                        
+                if len(layers) > 0:
+                    geom_list = layerGeomsWgs84(layers[0])
+
                     for geom in geom_list:
                         cells = self.polygon_to_h3(geom, resolution)
                         all_cells.update(cells)
             
             hexagons = []
             for cell in all_cells:
-                boundary = h3.cell_to_boundary(cell)
-                hexagon = Polygon([(lng, lat) for lat, lng in boundary])
-                hexagons.append([cell, hexagon])
+                hexagons.append([cell, h3CellGeom(cell)])
             
             self.createGPKG2(hexagons, output_folder_path)
             
 
     def execute(self):        
-        working_folder_path = self.dlg.le_wdir.text()
+        working_folder_path = self.workDir()
         
-        if not os.path.isdir(self.dlg.le_wdir.text()):
+        if not os.path.isdir(working_folder_path):
             QMessageBox.critical(None, "ERROR", """Invalid working directory!""")
             return
         
@@ -887,20 +992,27 @@ class DGGRID:
             if not any([self.dlg.chb_polygon_2.isChecked(), self.dlg.chb_centroid_2.isChecked(),
                         self.dlg.chb_neighbor_2.isChecked(), self.dlg.chb_children_2.isChecked(), self.dlg.chb_metafile_2.isChecked()]):
                 QMessageBox.critical(None, "ERROR", """Output Type is not selected!""")
-                return                
+                return
+
+        if dgg_type.startswith("UBER H3") and not self.ensureH3():
+            return
+
+        if self.dlg.tabWidget.currentIndex() == 0 and not self.bigRunOk(self.dlg.cb_dggstype.currentText()):
+            return
+
+        self.saveUiSettings()
 
         self.dlg.btn_execute.setText("GENERATING...")
         self.dlg.setEnabled(False)
         self.dlg.processEvents()
 
-        exe_path = self.local_path
         
         
         if dgg_type == "UBER H3_t1":
             self.run_uber_h3()
 
-        if dgg_type == "UBER H3_t2":
-            output_folder_path = self.dlg.le_wdir.text()
+        elif dgg_type == "UBER H3_t2":
+            output_folder_path = self.workDir()
             
             lw_cnt = self.dlg.lw_cellids.count()
             cell_id_list = set([self.dlg.lw_cellids.item(x).text() for x in range(lw_cnt)])
@@ -914,9 +1026,7 @@ class DGGRID:
         
                 hexagons = []
                 for cell in all_cells:
-                    boundary = h3.cell_to_boundary(cell)
-                    hexagon = Polygon([(lng, lat) for lat, lng in boundary])
-                    hexagons.append([cell, hexagon])
+                    hexagons.append([cell, h3CellGeom(cell)])
                 
                 self.createGPKG2(hexagons, output_folder_path, out_type="polygon")
                 
@@ -930,9 +1040,7 @@ class DGGRID:
         
                 hexagons = []
                 for cell in all_cells:
-                    boundary = h3.cell_to_boundary(cell)
-                    hexagon = Polygon([(lng, lat) for lat, lng in boundary])
-                    hexagons.append([cell, hexagon])
+                    hexagons.append([cell, h3CellGeom(cell)])
                 
                 self.createGPKG2(hexagons, output_folder_path, out_type="neighbor")
             
@@ -946,9 +1054,7 @@ class DGGRID:
         
                 hexagons = []
                 for cell in all_cells:
-                    boundary = h3.cell_to_boundary(cell)
-                    hexagon = Polygon([(lng, lat) for lat, lng in boundary])
-                    hexagons.append([cell, hexagon])
+                    hexagons.append([cell, h3CellGeom(cell)])
                 
                 self.createGPKG2(hexagons, output_folder_path, out_type="children", child_res=child_res)
         
@@ -966,9 +1072,8 @@ class DGGRID:
                 with open(meta_file_path, "w") as f:
                     f.write(meta)
     
-                cmd = [exe_path, meta_file_path]
-    
-                subprocess.call(cmd)
+                if not self.runDggrid(meta_file_path):
+                    raise RuntimeError("dggrid failed, see log panel DGGRID")
                 
                 if self.dlg.tabWidget.currentIndex() == 0:
                 
@@ -998,8 +1103,8 @@ class DGGRID:
                     if meta_dict.get("neighbor_output_file_name"):
                         neighbor_output_file_name = meta_dict["neighbor_output_file_name"]
                     
-                    if meta_dict.get("children_output_file_name"):
-                        children_output_file_name = meta_dict["children_output_file_name"]
+                    if meta_dict.get("indexing_children_output_file_name"):
+                        children_output_file_name = meta_dict["indexing_children_output_file_name"]
                     
                     if self.dlg.chb_neighbor_2.isChecked():
                         nbr_path = neighbor_output_file_name + ".nbr"
@@ -1020,7 +1125,7 @@ class DGGRID:
                         os.remove(nbr_path)
                     
                     if self.dlg.chb_children_2.isChecked():
-                        chd_path = children_output_file_name + ".chd"
+                        chd_path = children_output_file_name + ".ndxChd"
                         chd_out_path = self.createPath2(dtype="chd", tmp_uuid=tmp_uuid)
                         
                         if os.path.isfile(chd_path):
@@ -1053,7 +1158,7 @@ class DGGRID:
                     
                     for s in glob(os.path.join(working_folder_path, "*" + tmp_uuid + ".*")):
                         if not self.dlg.chb_metafile_2.isChecked():
-                            if ("seqnums_" in s):
+                            if ("cellids_" in s):
                                 os.remove(s)
                     
                     if not self.dlg.chb_metafile_2.isChecked():
@@ -1081,7 +1186,7 @@ class DGGRID:
         for r in range(row_cnt):
             table.removeRow(0)
         
-        item_list = [i for i in self.createMetaDict(self.tmp_uuid2, create_seqnum=False, create_region=False).items()]
+        item_list = [i for i in self.createMetaDict(self.tmp_uuid2).items()]
         
         for e, (k,v) in enumerate(item_list):
             table.insertRow(e)
@@ -1099,7 +1204,7 @@ class DGGRID:
         for r in range(row_cnt):
             table.removeRow(0)
         
-        item_list = [i for i in self.createMetaDict(self.tmp_uuid2, create_seqnum=False, create_region=False).items()]
+        item_list = [i for i in self.createMetaDict(self.tmp_uuid2).items()]
         
         for e, (k,v) in enumerate(item_list):
             table.insertRow(e)
@@ -1142,29 +1247,26 @@ class DGGRID:
                 
             meta = self.createMetaFromDict(meta_dict)
             
-            self.dlg.btn_execute.setText("GENERATING...")
-            self.dlg.setEnabled(False)
-            self.dlg.processEvents()
-            
-            meta_folder_path = self.dlg2.le_wdir.text()
+            meta_folder_path = self.dlg2.le_wdir.text().strip() or QgsProcessingUtils.tempFolder()
             meta_file_name = f"metafile_{self.tmp_uuid2}"
             
             if not os.path.isdir(meta_folder_path):
                 QMessageBox.critical(None, "ERROR", """Invalid working directory!""")
                 return
             
+            self.dlg.btn_execute.setText("GENERATING...")
+            self.dlg.setEnabled(False)
+            self.dlg.processEvents()
+            
             meta_file_path = os.path.join(meta_folder_path, meta_file_name)
             
             with open(meta_file_path, "w") as f:
                 f.write(meta)
                 
-            exe_path = self.local_path
-            cmd = [exe_path, meta_file_path]
-
-            subprocess.call(cmd)
+            self.runDggrid(meta_file_path)
             
             
-            self.dlg.btn_execute.setText("GENERATE")
+            self.dlg.btn_execute.setText("GENERATE GRIDS")
             self.dlg.setEnabled(True)
             self.dlg.processEvents()
             
@@ -1191,7 +1293,8 @@ class DGGRID:
             self.download_exe()
             
             self.dlg.setWindowIcon(QIcon(':/plugins/dggrid/icon.png'))
-            self.dlg.lbl_wdir.setText('<html><head/><body><p><span style=" color:#ff0000;"> Invalid folder path! </span></p></body></html>')
+            self.dlg.le_wdir.setPlaceholderText("(temporary, QGIS processing temp folder)")
+            self.dlg2.le_wdir.setPlaceholderText("(temporary, QGIS processing temp folder)")
 
             layers = [v.name() for v in QgsProject.instance().mapLayers().values()]
             self.dlg.cb_layers.clear()
@@ -1199,8 +1302,8 @@ class DGGRID:
             self.checkLayer()
             
             self.dlg.cb_dggstype.insertSeparator(15)
-            self.dlg.cb_dggstype_2.insertSeparator(15)
-            self.dlg.le_cellid.setVisible(False)
+            self.dlg.cb_dggstype_2.insertSeparator(self.dlg.cb_dggstype_2.findText("UBER H3"))
+            self.dlg.sb_cellid.setVisible(False)
             
             self.dlg.btn_canvasExtent.clicked.connect(self.getCanvasExtent)
             self.dlg.btn_layerextent.clicked.connect(self.getLayerExtent)
@@ -1225,6 +1328,7 @@ class DGGRID:
             
             self.dlg.cb_layers.currentTextChanged.connect(self.checkLayer)
             
+            self.dlg.chb_advanced.toggled.connect(self.showAdvanced)
             self.dlg.pb_options.clicked.connect(self.optionsScreen)
             self.dlg2.pb_loadFromGui.clicked.connect(self.loadFromGui)
             
@@ -1235,6 +1339,11 @@ class DGGRID:
             self.dlg2.pb_removeline.clicked.connect(self.optionsTable)
             self.dlg2.pb_cleartable.clicked.connect(self.optionsTable)
             self.dlg2.pb_run.clicked.connect(self.optionsTable)
+
+            self.loadUiSettings()
+            self.showAdvanced()
+            self.setDggridAvailable()
+            self.dlg.show()
             
             
             
